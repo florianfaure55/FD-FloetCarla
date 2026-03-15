@@ -1,0 +1,1405 @@
+# =============================================================================
+# MODULE 11 v5 — STREAMLIT DASHBOARD 10 PAGES
+# ESG : Divergences REF/BLOOM | Méthode Biais | Méthode Consensus
+# M9  : Performance | Facteurs | Risque
+# M10 : Quartiles | Long-Short | Time-Varying | Momentum
+# =============================================================================
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import pickle
+import os
+import plotly.graph_objects as go
+import plotly.express as px
+from plotly.subplots import make_subplots
+from scipy import stats as sp_stats
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CONFIG
+# ═══════════════════════════════════════════════════════════════════════════════
+
+st.set_page_config(
+    page_title="ESG Dashboard v5 — Modules 9 & 10",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+PICKLE_M9  = "output_figures/module9_results.pkl"
+PICKLE_M10 = "output_figures/module10_results.pkl"
+PICKLE_ESG = "output_figures/esg_providers.pkl"
+
+SC_COLORS = {
+    'Best-in-Universe': '#27ae60', 'Best-in-Class': '#2980b9',
+    'Exclusion 15%': '#f39c12', 'Libre': '#8e44ad',
+    'Worst (contrôle)': '#e74c3c',
+    'S&P 500 (SPY)': '#95a5a6', 'STOXX Europe 600': '#7f8c8d',
+}
+Q_COLORS = {
+    'Q1 (Worst)': '#e74c3c', 'Q2': '#e67e22',
+    'Q3': '#3498db', 'Q4 (Best)': '#27ae60',
+}
+QM_COLORS = {
+    'ΔQ1 (Déclin)': '#e74c3c', 'ΔQ2': '#e67e22',
+    'ΔQ3': '#3498db', 'ΔQ4 (Amélioration)': '#27ae60',
+}
+BENCHMARKS = {'S&P 500 (SPY)', 'STOXX Europe 600'}
+FC = ['#3498db', '#e74c3c', '#f39c12', '#27ae60', '#9b59b6', '#1abc9c']
+P12 = ['#3498db', '#e74c3c', '#27ae60', '#f39c12', '#9b59b6', '#1abc9c',
+       '#e67e22', '#2c3e50', '#d35400', '#8e44ad', '#16a085', '#c0392b']
+
+try:
+    pd.Series(dtype=float).resample('YE')
+    YA = 'YE'
+except Exception:
+    YA = 'Y'
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DARK THEME CSS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+st.markdown("""
+<style>
+    .stApp { background-color: #0f1117; }
+    .metric-card {
+        background: #1a1d27; border: 1px solid #2d3142; border-radius: 10px;
+        padding: 14px; text-align: center;
+    }
+    .metric-label { font-size: 10px; color: #a0a3b1; text-transform: uppercase; letter-spacing: .5px; }
+    .metric-value { font-size: 24px; font-weight: 700; margin: 4px 0; }
+    .metric-sub { font-size: 10px; color: #a0a3b1; }
+    .pos { color: #27ae60; } .neg { color: #e74c3c; } .neu { color: #a0a3b1; }
+    .method-box {
+        background: #1a1d27; border-left: 3px solid #2980b9; border-radius: 0 10px 10px 0;
+        padding: 18px; margin-bottom: 16px; font-size: 13px; color: #a0a3b1; line-height: 1.7;
+    }
+    .method-box b { color: #e4e6eb; }
+    .method-box code { background: #242836; padding: 2px 6px; border-radius: 3px; color: #f39c12; }
+    .pipe-step {
+        display: inline-block; padding: 6px 12px; border-radius: 6px;
+        font-weight: 600; font-size: 12px; margin: 2px;
+    }
+    div[data-testid="stSidebar"] { background-color: #1a1d27; }
+    .badge-pass { background: rgba(39,174,96,.2); color: #27ae60; padding: 2px 8px;
+                  border-radius: 4px; font-weight: 600; font-size: 11px; }
+    .badge-fail { background: rgba(231,76,60,.2); color: #e74c3c; padding: 2px 8px;
+                  border-radius: 4px; font-weight: 600; font-size: 11px; }
+    .badge-warn { background: rgba(243,156,18,.2); color: #f39c12; padding: 2px 8px;
+                  border-radius: 4px; font-weight: 600; font-size: 11px; }
+</style>
+""", unsafe_allow_html=True)
+
+PLOTLY_LAYOUT = dict(
+    template="plotly_dark",
+    paper_bgcolor="#1a1d27",
+    plot_bgcolor="#1a1d27",
+    font=dict(family="Segoe UI, system-ui, sans-serif", size=11, color="#a0a3b1"),
+    margin=dict(l=50, r=20, t=40, b=40),
+    legend=dict(font=dict(size=10)),
+)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# UTILS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def gc(name):
+    return SC_COLORS.get(name, Q_COLORS.get(name, QM_COLORS.get(name, '#666')))
+
+
+def metric_card(label, value, sub="", css_class=""):
+    st.markdown(f"""
+    <div class="metric-card">
+        <div class="metric-label">{label}</div>
+        <div class="metric-value {css_class}">{value}</div>
+        <div class="metric-sub">{sub}</div>
+    </div>""", unsafe_allow_html=True)
+
+
+def val_class(v):
+    if v is None: return "neu"
+    try:
+        return "pos" if float(v) > 0 else ("neg" if float(v) < 0 else "neu")
+    except Exception:
+        return "neu"
+
+
+def f(v, d=2):
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return "—"
+    return f"{float(v):.{d}f}"
+
+
+def thin(s, step=3):
+    if len(s) == 0:
+        return [], []
+    idx = sorted(set(list(range(0, len(s), step)) + [len(s) - 1]))
+    return [s.index[i] for i in idx], [float(s.iloc[i]) for i in idx]
+
+
+def plotly_fig(**kwargs):
+    fig = go.Figure()
+    fig.update_layout(**PLOTLY_LAYOUT, **kwargs)
+    return fig
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# LOAD DATA
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@st.cache_data
+def load_all():
+    with open(PICKLE_M9, 'rb') as fp:
+        R = pickle.load(fp)
+
+    R10 = {}
+    if os.path.exists(PICKLE_M10):
+        with open(PICKLE_M10, 'rb') as fp:
+            R10 = pickle.load(fp)
+
+    EP = {}
+    if os.path.exists(PICKLE_ESG):
+        with open(PICKLE_ESG, 'rb') as fp:
+            EP = pickle.load(fp)
+
+    return R, R10, EP
+
+
+@st.cache_data
+def prepare_data(_R, _R10, _EP):
+    R, R10, EP = _R, _R10, _EP
+    D = {}
+    esg = R.get('esg_by_yr_tk', {})
+    sec_map = R.get('yahoo_to_sector', {})
+    name_map = R.get('yahoo_to_name', {})
+    all_yrs = sorted(esg.keys())
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ESG PAGE 1: DIVERGENCES REF vs BLOOM
+    # ══════════════════════════════════════════════════════════════════════════
+    raw_prov = EP.get('raw_by_provider', {})
+    ref_data, bloom_data = {}, {}
+    ref_name, bloom_name = 'Refinitiv', 'Bloomberg'
+    for p_name, p_data in raw_prov.items():
+        pl = p_name.lower()
+        if any(x in pl for x in ['refinitiv', 'ref', 'lseg', 'eikon']):
+            ref_data, ref_name = p_data, p_name
+        elif any(x in pl for x in ['bloomberg', 'bloom', 'bbg']):
+            bloom_data, bloom_name = p_data, p_name
+    if not ref_data and not bloom_data and len(raw_prov) >= 2:
+        prov_list = sorted(raw_prov.keys())
+        ref_name, bloom_name = prov_list[0], prov_list[1]
+        ref_data, bloom_data = raw_prov[ref_name], raw_prov[bloom_name]
+    D['ref_name'], D['bloom_name'] = ref_name, bloom_name
+
+    scatter_data = {}
+    for yr in all_yrs:
+        ref_yr = ref_data.get(yr, {})
+        bloom_yr = bloom_data.get(yr, {})
+        common = [t for t in ref_yr if t in bloom_yr
+                  and not np.isnan(ref_yr.get(t, np.nan))
+                  and not np.isnan(bloom_yr.get(t, np.nan))]
+        if len(common) < 10:
+            continue
+        ref_s = [round(ref_yr[t], 1) for t in common]
+        bloom_s = [round(bloom_yr[t], 1) for t in common]
+        rho, pval = sp_stats.spearmanr(ref_s, bloom_s)
+        divergences = []
+        for t in common:
+            diff = ref_yr[t] - bloom_yr[t]
+            divergences.append({
+                'ticker': t, 'name': name_map.get(t, t),
+                'sector': sec_map.get(t, '?'),
+                'ref': round(ref_yr[t], 1), 'bloom': round(bloom_yr[t], 1),
+                'diff': round(diff, 1), 'abs_diff': round(abs(diff), 1),
+            })
+        divergences.sort(key=lambda x: x['abs_diff'], reverse=True)
+        abs_diffs = [abs(ref_yr[t] - bloom_yr[t]) for t in common]
+        sd_diffs = np.std(abs_diffs) if abs_diffs else 1
+        scatter_data[str(yr)] = {
+            'ref': ref_s, 'bloom': bloom_s,
+            'tickers': [name_map.get(t, t)[:15] for t in common],
+            'rho': round(rho, 3), 'p': round(pval, 4), 'n': len(common),
+            'top_divergences': divergences[:20],
+            'mean_abs_diff': round(np.mean(abs_diffs), 1),
+            'median_abs_diff': round(np.median(abs_diffs), 1),
+            'pct_agree_quartile': round(
+                sum(1 for d in abs_diffs if d < sd_diffs) / len(common) * 100, 1
+            ) if common else 0,
+        }
+    D['scatter_ref_bloom'] = scatter_data
+
+    # Distribution overlay (dernier année avec assez de données)
+    for yr in reversed(all_yrs):
+        ref_yr = ref_data.get(yr, {})
+        bloom_yr = bloom_data.get(yr, {})
+        ref_scores = [v for v in ref_yr.values() if not np.isnan(v)]
+        bloom_scores = [v for v in bloom_yr.values() if not np.isnan(v)]
+        if len(ref_scores) > 20 and len(bloom_scores) > 20:
+            bins = np.linspace(min(min(ref_scores), min(bloom_scores)),
+                               max(max(ref_scores), max(bloom_scores)), 21)
+            h_ref, _ = np.histogram(ref_scores, bins=bins)
+            h_bloom, _ = np.histogram(bloom_scores, bins=bins)
+            D['dist_overlay'] = {
+                'year': int(yr), 'edges': bins.tolist(),
+                'ref_hist': h_ref.tolist(), 'bloom_hist': h_bloom.tolist(),
+                'ref_stats': {'mean': round(np.mean(ref_scores), 1),
+                              'std': round(np.std(ref_scores), 1), 'n': len(ref_scores)},
+                'bloom_stats': {'mean': round(np.mean(bloom_scores), 1),
+                                'std': round(np.std(bloom_scores), 1), 'n': len(bloom_scores)},
+            }
+            break
+    D.setdefault('dist_overlay', {})
+
+    # Rank stability
+    rank_stab = []
+    for i in range(len(all_yrs) - 1):
+        y1, y2 = all_yrs[i], all_yrs[i + 1]
+        common = [t for t in esg[y1] if t in esg[y2]
+                  and not np.isnan(esg[y1][t]) and not np.isnan(esg[y2][t])]
+        if len(common) > 20:
+            rho, _ = sp_stats.spearmanr([esg[y1][t] for t in common],
+                                        [esg[y2][t] for t in common])
+            rank_stab.append({'yr1': int(y1), 'yr2': int(y2), 'rho': round(rho, 3), 'n': len(common)})
+    D['rank_stability'] = rank_stab
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ESG PAGE 2: BIAIS
+    # ══════════════════════════════════════════════════════════════════════════
+    esg_sector = {}
+    for yr in all_yrs:
+        by_sec = {}
+        for tk, sc in esg[yr].items():
+            if np.isnan(sc):
+                continue
+            sec = sec_map.get(tk, 'Unknown')
+            by_sec.setdefault(sec, []).append(sc)
+        all_scores_yr = [s for v in by_sec.values() for s in v]
+        if not all_scores_yr:
+            continue
+        global_mean = np.mean(all_scores_yr)
+        sectors, means, biases, counts, stds = [], [], [], [], []
+        for sec in sorted(by_sec.keys()):
+            if len(by_sec[sec]) < 3:
+                continue
+            m = np.mean(by_sec[sec])
+            sectors.append(sec)
+            means.append(round(m, 1))
+            biases.append(round(m - global_mean, 1))
+            counts.append(len(by_sec[sec]))
+            stds.append(round(np.std(by_sec[sec]), 1))
+        esg_sector[str(yr)] = {
+            'sectors': sectors, 'means': means, 'biases': biases,
+            'counts': counts, 'stds': stds, 'global_mean': round(global_mean, 1),
+        }
+    D['esg_sector'] = esg_sector
+
+    # Debiasing impact
+    cons_raw = EP.get('consensus_raw', {})
+    cons_deb = EP.get('consensus_debiased', esg)
+    debiasing_impact = {}
+    for yr in all_yrs:
+        if yr in cons_raw and yr in cons_deb:
+            common = [t for t in cons_raw[yr] if t in cons_deb[yr]
+                      and not np.isnan(cons_raw[yr][t]) and not np.isnan(cons_deb[yr][t])]
+            if len(common) > 20:
+                raw_s = [cons_raw[yr][t] for t in common]
+                deb_s = [cons_deb[yr][t] for t in common]
+                rho, _ = sp_stats.spearmanr(raw_s, deb_s)
+                sec_bias_before, sec_bias_after = {}, {}
+                for t in common:
+                    sec = sec_map.get(t, 'Unknown')
+                    sec_bias_before.setdefault(sec, []).append(cons_raw[yr][t])
+                    sec_bias_after.setdefault(sec, []).append(cons_deb[yr][t])
+                before_range = (max(np.mean(v) for v in sec_bias_before.values())
+                                - min(np.mean(v) for v in sec_bias_before.values())) if len(sec_bias_before) > 1 else 0
+                after_range = (max(np.mean(v) for v in sec_bias_after.values())
+                               - min(np.mean(v) for v in sec_bias_after.values())) if len(sec_bias_after) > 1 else 0
+                debiasing_impact[str(yr)] = {
+                    'n': len(common), 'raw_mean': round(np.mean(raw_s), 1),
+                    'raw_std': round(np.std(raw_s), 1), 'deb_mean': round(np.mean(deb_s), 1),
+                    'deb_std': round(np.std(deb_s), 1), 'rank_corr': round(rho, 3),
+                    'mean_abs_change': round(np.mean(np.abs(np.array(deb_s) - np.array(raw_s))), 2),
+                    'sector_spread_before': round(before_range, 1),
+                    'sector_spread_after': round(after_range, 1),
+                }
+    D['debiasing_impact'] = debiasing_impact
+
+    # Size bias
+    all_prices = R.get('all_prices', pd.DataFrame())
+    size_bias = {}
+    if len(all_prices) > 0:
+        for yr in all_yrs:
+            try:
+                mask = all_prices.index.year == yr
+                yr_prices = all_prices[mask].iloc[-1] if mask.any() else None
+            except Exception:
+                yr_prices = None
+            if yr_prices is None:
+                continue
+            pairs = [(tk, yr_prices.get(tk, np.nan), esg[yr].get(tk, np.nan))
+                     for tk in esg[yr] if tk in yr_prices.index]
+            pairs = [(t, p, s) for t, p, s in pairs if not np.isnan(p) and not np.isnan(s) and p > 0]
+            if len(pairs) < 30:
+                continue
+            prices_arr = np.array([p for _, p, _ in pairs])
+            scores_arr = np.array([s for _, _, s in pairs])
+            try:
+                quintiles = pd.qcut(prices_arr, 5,
+                                    labels=['Q1 Small', 'Q2', 'Q3', 'Q4', 'Q5 Large'],
+                                    duplicates='drop')
+                q_means = {}
+                for q in quintiles.unique():
+                    m = quintiles == q
+                    q_means[str(q)] = round(float(np.mean(scores_arr[m])), 1)
+                rho, p = sp_stats.spearmanr(prices_arr, scores_arr)
+                size_bias[str(yr)] = {'quintile_means': q_means, 'corr': round(rho, 3), 'p': round(p, 4)}
+            except Exception:
+                pass
+    D['size_bias'] = size_bias
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ESG PAGE 3: CONSENSUS
+    # ══════════════════════════════════════════════════════════════════════════
+    coverage = {'years': [], 'ref_n': [], 'bloom_n': [], 'common_n': [], 'consensus_n': []}
+    for yr in all_yrs:
+        ref_yr = ref_data.get(yr, {})
+        bloom_yr = bloom_data.get(yr, {})
+        ref_valid = {t for t, v in ref_yr.items() if not np.isnan(v)}
+        bloom_valid = {t for t, v in bloom_yr.items() if not np.isnan(v)}
+        coverage['years'].append(int(yr))
+        coverage['ref_n'].append(len(ref_valid))
+        coverage['bloom_n'].append(len(bloom_valid))
+        coverage['common_n'].append(len(ref_valid & bloom_valid))
+        coverage['consensus_n'].append(len([t for t, v in esg[yr].items() if not np.isnan(v)]))
+    D['provider_coverage'] = coverage
+
+    evolution = {'years': [], 'mean': [], 'median': [], 'p25': [], 'p75': [], 'std': [], 'count': []}
+    for yr in all_yrs:
+        scores = [v for v in esg[yr].values() if not np.isnan(v)]
+        if not scores:
+            continue
+        evolution['years'].append(int(yr))
+        evolution['mean'].append(round(np.mean(scores), 1))
+        evolution['median'].append(round(np.median(scores), 1))
+        evolution['p25'].append(round(np.percentile(scores, 25), 1))
+        evolution['p75'].append(round(np.percentile(scores, 75), 1))
+        evolution['std'].append(round(np.std(scores), 1))
+        evolution['count'].append(len(scores))
+    D['esg_evolution'] = evolution
+
+    q_bounds = {'years': [], 'q25': [], 'q50': [], 'q75': []}
+    for yr in all_yrs:
+        scores = sorted([v for v in esg[yr].values() if not np.isnan(v)])
+        if len(scores) < 20:
+            continue
+        q_bounds['years'].append(int(yr))
+        q_bounds['q25'].append(round(np.percentile(scores, 25), 1))
+        q_bounds['q50'].append(round(np.percentile(scores, 50), 1))
+        q_bounds['q75'].append(round(np.percentile(scores, 75), 1))
+    D['quartile_bounds'] = q_bounds
+
+    esg_dist = {}
+    for yr in all_yrs:
+        scores = [v for v in esg[yr].values() if not np.isnan(v)]
+        if not scores:
+            continue
+        h, e = np.histogram(scores, bins=20)
+        esg_dist[str(yr)] = {
+            'hist': h.tolist(), 'edges': e.tolist(),
+            'mean': round(np.mean(scores), 1), 'median': round(np.median(scores), 1),
+            'std': round(np.std(scores), 1), 'count': len(scores),
+        }
+    D['esg_distribution'] = esg_dist
+
+    transitions = []
+    for i in range(len(all_yrs) - 1):
+        y1, y2 = all_yrs[i], all_yrs[i + 1]
+        common = [t for t in esg[y1] if t in esg[y2]
+                  and not np.isnan(esg[y1][t]) and not np.isnan(esg[y2][t])]
+        if len(common) < 20:
+            continue
+        s1 = pd.Series({t: esg[y1][t] for t in common})
+        s2 = pd.Series({t: esg[y2][t] for t in common})
+        q1 = pd.qcut(s1, 4, labels=['Q1', 'Q2', 'Q3', 'Q4'], duplicates='drop')
+        q2 = pd.qcut(s2, 4, labels=['Q1', 'Q2', 'Q3', 'Q4'], duplicates='drop')
+        same = sum(1 for t in common if q1[t] == q2[t])
+        transitions.append({'period': f"{y1}→{y2}", 'n': len(common),
+                            'persistence': round(same / len(common) * 100, 1)})
+    D['quartile_transitions'] = transitions
+
+    if len(all_yrs) >= 2:
+        yr1, yr2 = all_yrs[0], all_yrs[-1]
+        changes = []
+        for tk in esg[yr2]:
+            if tk in esg.get(yr1, {}) and not np.isnan(esg[yr2][tk]) and not np.isnan(esg[yr1][tk]):
+                changes.append({
+                    'ticker': tk, 'name': name_map.get(tk, tk), 'sector': sec_map.get(tk, '?'),
+                    's1': round(float(esg[yr1][tk]), 1), 's2': round(float(esg[yr2][tk]), 1),
+                    'delta': round(float(esg[yr2][tk] - esg[yr1][tk]), 1),
+                })
+        changes.sort(key=lambda x: x['delta'], reverse=True)
+        D['top_improvers'] = changes[:15]
+        D['top_decliners'] = changes[-15:][::-1]
+    else:
+        D['top_improvers'], D['top_decliners'] = [], []
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # M9 DATA
+    # ══════════════════════════════════════════════════════════════════════════
+    curves_raw = {}
+    for n, curve in R.get('curves', {}).items():
+        try:
+            curves_raw[n] = curve.dropna()
+        except Exception:
+            pass
+    D['curves_raw'] = curves_raw
+
+    D['df_metrics'] = R.get('df_metrics', pd.DataFrame())
+    D['df_ff'] = R.get('df_ff', pd.DataFrame())
+    D['df_bear'] = R.get('df_bear', pd.DataFrame())
+    D['df_regime'] = R.get('df_regime', pd.DataFrame())
+    D['yearly_turnovers'] = R.get('yearly_turnovers', {})
+    D['detail_tables'] = R.get('detail_tables', {})
+    D['rolling_loadings'] = R.get('rolling_loadings', {})
+    D['df_sec_comp'] = R.get('df_sec_comp', pd.DataFrame())
+    D['all_yrs'] = all_yrs
+
+    # Annual returns
+    ann = {}
+    for n, curve in curves_raw.items():
+        try:
+            y = curve.resample(YA).last()
+            r = y.pct_change().dropna()
+            ann[n] = {'years': [d.year for d in r.index], 'returns': [round(float(x) * 100, 2) for x in r.values]}
+        except Exception:
+            pass
+    D['annual_returns'] = ann
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # M10 DATA
+    # ══════════════════════════════════════════════════════════════════════════
+    # Quartile curves
+    qc_raw = {}
+    for key in ['q_curves', 'quartile_curves', 'curves_quartiles']:
+        if key in R10 and isinstance(R10[key], dict) and len(R10[key]) > 0:
+            for q, curve in R10[key].items():
+                try:
+                    if isinstance(curve, pd.Series):
+                        qc_raw[q] = curve.dropna()
+                    elif isinstance(curve, pd.DataFrame):
+                        qc_raw[q] = curve.iloc[:, 0].dropna()
+                except Exception:
+                    pass
+            break
+    D['quartile_curves_raw'] = qc_raw
+
+    # Quartile FF6
+    qf_data = []
+    for key in ['q_ff', 'df_qf', 'quartile_ff6', 'df_ff_quartiles']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            df = R10[key]
+            alpha_col, q_col, p_col, sig_col, r2_col, bmkt_col = None, None, None, None, None, None
+            for c in df.columns:
+                cl = c.lower()
+                if 'lpha' in cl and alpha_col is None: alpha_col = c
+                if c in ['Quartile', 'quartile', 'Q', 'Name', 'Scenario'] and q_col is None: q_col = c
+                if c in ['p', 'p_value', 'p FF6', 'p-value'] and p_col is None: p_col = c
+                if c in ['Sig', 'Sig FF6', 'sig', 'Signif'] and sig_col is None: sig_col = c
+                if ('r²' in cl or 'r2' in cl) and r2_col is None: r2_col = c
+                if ('β mkt' in cl or 'beta_mkt' in cl or 'b_mkt' in cl) and bmkt_col is None: bmkt_col = c
+            for _, row in df.iterrows():
+                try:
+                    qf_data.append({
+                        'Quartile': str(row[q_col]) if q_col else str(row.name),
+                        'Alpha%': round(float(row[alpha_col]), 2) if alpha_col and not pd.isna(row[alpha_col]) else None,
+                        'p': round(float(row[p_col]), 4) if p_col and not pd.isna(row[p_col]) else None,
+                        'Sig': str(row[sig_col]) if sig_col and not pd.isna(row[sig_col]) else '—',
+                        'R2': round(float(row[r2_col]), 4) if r2_col and not pd.isna(row[r2_col]) else None,
+                        'β MKT': round(float(row[bmkt_col]), 3) if bmkt_col and not pd.isna(row[bmkt_col]) else None,
+                    })
+                except Exception:
+                    pass
+            break
+    D['quartile_ff6'] = qf_data
+
+    # FM slopes
+    fm = None
+    for key in ['fm', 'df_fm', 'fama_macbeth']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            fm = R10[key]
+            break
+    if fm is not None:
+        slope_col, month_col = None, None
+        for c in fm.columns:
+            if 'slope' in c.lower() and 'esg' in c.lower() and slope_col is None: slope_col = c
+            if c.lower() in ['month', 'date'] and month_col is None: month_col = c
+        if slope_col is None:
+            for c in fm.columns:
+                if 'slope' in c.lower(): slope_col = c; break
+        if slope_col:
+            D['fm_slopes'] = fm[[slope_col]].copy()
+            D['fm_slopes'].columns = ['slope']
+            if month_col:
+                D['fm_slopes'].index = fm[month_col]
+        else:
+            D['fm_slopes'] = pd.DataFrame()
+    else:
+        D['fm_slopes'] = pd.DataFrame()
+
+    # Bootstrap
+    for key in ['boot', 'df_boot', 'bootstrap']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            D['bootstrap'] = R10[key]
+            break
+    else:
+        D['bootstrap'] = pd.DataFrame()
+
+    # Sub-period
+    for key in ['sub', 'df_sub', 'sub_period']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            D['sub_period'] = R10[key]
+            break
+    else:
+        D['sub_period'] = pd.DataFrame()
+
+    # Rolling LS
+    rls = None
+    for key in ['roll_ls', 'df_roll_ls', 'rolling_ls']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            rls = R10[key]
+            break
+    D['roll_ls_raw'] = rls
+
+    # Spread annual
+    spy = R10.get('spread_by_yr', R10.get('annual_spread', {}))
+    D['spread_annual'] = spy
+
+    # Momentum curves
+    mc_raw = {}
+    for key in ['qm_curves', 'momentum_curves', 'delta_curves']:
+        if key in R10 and isinstance(R10[key], dict):
+            for q, curve in R10[key].items():
+                try:
+                    mc_raw[q] = curve.dropna()
+                except Exception:
+                    pass
+            break
+    D['momentum_curves_raw'] = mc_raw
+
+    # Momentum FF6
+    for key in ['qm_ff', 'df_qm', 'momentum_ff6', 'df_qm_mom']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            D['momentum_ff6'] = R10[key]
+            break
+    else:
+        D['momentum_ff6'] = pd.DataFrame()
+
+    # Regulatory break
+    for key in ['reg_break', 'df_reg_break', 'regulatory']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            D['reg_break'] = R10[key]
+            break
+    else:
+        D['reg_break'] = pd.DataFrame()
+
+    # Conditional premium
+    for key in ['cond_premium', 'df_cond', 'conditional']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            D['cond_premium'] = R10[key]
+            break
+    else:
+        D['cond_premium'] = pd.DataFrame()
+
+    D['gmb_stats'] = R10.get('gmb_stats', {})
+    D['bic_vs_biu'] = R10.get('bic_vs_biu', {})
+
+    # FF7
+    for key in ['df_ff7', 'ff7']:
+        if key in R10 and isinstance(R10[key], pd.DataFrame) and len(R10[key]) > 0:
+            D['ff7'] = R10[key]
+            break
+    else:
+        D['ff7'] = pd.DataFrame()
+
+    tests = R10.get('tests', [])
+    D['tests_recap'] = [{'name': t[0], 'result': t[1], 'verdict': t[2]} for t in tests] if tests else []
+
+    return D
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PAGE RENDERERS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ─── ESG PAGE 1: DIVERGENCES ─────────────────────────────────────────────────
+def page_esg_divergences(D):
+    RN, BN = D['ref_name'], D['bloom_name']
+    st.markdown(f"## 🔀 Divergences {RN} vs {BN}")
+    st.caption("Écarts de notation entre les deux fournisseurs ESG")
+
+    st.markdown(f"""
+    <div class="method-box">
+        <h3>📖 Pourquoi étudier les divergences ?</h3>
+        Les agences ESG utilisent des <b>méthodologies différentes</b> (pondérations E/S/G, périmètres, sources).
+        <span style="color:#3498db;font-weight:700">{RN}</span> et
+        <span style="color:#e67e22;font-weight:700">{BN}</span>
+        peuvent attribuer des scores très différents à une même entreprise.
+        La corrélation inter-fournisseurs (ρ Spearman) est souvent de <b>0.4–0.7</b> — bien inférieure
+        à ce qu'on observe pour les notations crédit (~0.95). Cette page mesure ces écarts pour justifier
+        la construction d'un <b>consensus</b>.
+    </div>
+    """, unsafe_allow_html=True)
+
+    sd = D['scatter_ref_bloom']
+    if not sd:
+        st.warning("Données REF/BLOOM non disponibles dans esg_providers.pkl")
+        return
+
+    yrs = sorted(sd.keys())
+    yr = st.select_slider("Année", options=yrs, value=yrs[-1], key="div_yr")
+    d = sd[yr]
+
+    # KPI cards
+    c1, c2, c3, c4, c5 = st.columns(5)
+    with c1: metric_card("ρ Spearman", f"{d['rho']:.3f}",
+                         "Bonne convergence" if d['rho'] > 0.7 else "Modérée" if d['rho'] > 0.5 else "Forte divergence",
+                         "pos" if d['rho'] > 0.7 else ("neg" if d['rho'] < 0.5 else "neu"))
+    with c2: metric_card("N commun", str(d['n']))
+    with c3: metric_card("|Écart| moyen", f"{d['mean_abs_diff']:.1f}", css_class="neg")
+    with c4: metric_card("|Écart| médian", f"{d['median_abs_diff']:.1f}")
+    with c5: metric_card("% accord (±1σ)", f"{d['pct_agree_quartile']:.1f}%")
+
+    col1, col2 = st.columns(2)
+
+    # Scatter
+    with col1:
+        fig = plotly_fig(title=f"Scatter {RN} vs {BN} ({yr})")
+        fig.add_trace(go.Scatter(
+            x=d['ref'], y=d['bloom'], mode='markers', text=d['tickers'],
+            marker=dict(color='#3498db', opacity=0.5, size=5),
+            hovertemplate='%{text}<br>' + RN + ': %{x}<br>' + BN + ': %{y}<extra></extra>',
+        ))
+        fig.add_trace(go.Scatter(
+            x=[0, 100], y=[0, 100], mode='lines',
+            line=dict(color='white', width=1, dash='dash'), showlegend=False,
+        ))
+        fig.update_xaxes(title_text=RN)
+        fig.update_yaxes(title_text=BN)
+        st.plotly_chart(fig, use_container_width=True)
+
+    # Distribution overlay
+    with col2:
+        dov = D.get('dist_overlay', {})
+        if dov and 'edges' in dov:
+            labels = [f"{e:.0f}" for e in dov['edges'][:-1]]
+            fig = plotly_fig(title=f"Distribution overlay ({dov['year']})")
+            fig.add_trace(go.Bar(
+                x=labels, y=dov['ref_hist'], name=f"{RN} (n={dov['ref_stats']['n']}, μ={dov['ref_stats']['mean']})",
+                marker_color='rgba(52,152,219,0.5)', marker_line_color='#3498db', marker_line_width=1,
+            ))
+            fig.add_trace(go.Bar(
+                x=labels, y=dov['bloom_hist'], name=f"{BN} (n={dov['bloom_stats']['n']}, μ={dov['bloom_stats']['mean']})",
+                marker_color='rgba(230,126,34,0.5)', marker_line_color='#e67e22', marker_line_width=1,
+            ))
+            fig.update_layout(barmode='overlay', yaxis_title="Nb entreprises")
+            st.plotly_chart(fig, use_container_width=True)
+
+    col3, col4 = st.columns(2)
+
+    # Rank stability
+    with col3:
+        rs = D['rank_stability']
+        if rs:
+            fig = plotly_fig(title="ρ Spearman consensus (consécutif)")
+            fig.add_trace(go.Bar(
+                x=[f"{r['yr1']}→{r['yr2']}" for r in rs],
+                y=[r['rho'] for r in rs],
+                marker_color=['#27ae60' if r['rho'] > 0.85 else '#f39c12' if r['rho'] > 0.7 else '#e74c3c' for r in rs],
+            ))
+            fig.update_yaxes(range=[0, 1], title_text="ρ Spearman consensus")
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Rho by year
+    with col4:
+        fig = plotly_fig(title=f"ρ {RN}↔{BN} par année")
+        fig.add_trace(go.Bar(
+            x=yrs, y=[sd[y]['rho'] for y in yrs],
+            marker_color=['#27ae60' if sd[y]['rho'] > 0.7 else '#f39c12' if sd[y]['rho'] > 0.5 else '#e74c3c' for y in yrs],
+        ))
+        fig.update_yaxes(range=[0, 1], title_text=f"ρ Spearman {RN}↔{BN}")
+        st.plotly_chart(fig, use_container_width=True)
+
+    # Top divergences table
+    st.subheader("🔴 Top 20 — Plus gros désaccords")
+    div_list = d.get('top_divergences', [])
+    if div_list:
+        df_div = pd.DataFrame(div_list)
+        df_div.columns = ['Ticker', 'Nom', 'Secteur', RN, BN, 'Δ (R−B)', '|Δ|']
+        st.dataframe(df_div, use_container_width=True, hide_index=True)
+
+
+# ─── ESG PAGE 2: BIAIS ──────────────────────────────────────────────────────
+def page_esg_bias(D):
+    st.markdown("## ⚖️ Correction des Biais — Méthodologie")
+    st.caption("Pipeline de débiaisage sectoriel et de taille")
+
+    st.markdown("""
+    <div class="method-box" style="border-left-color:#f39c12">
+        <h3>📖 Pipeline de correction des biais</h3>
+        <b>Problème :</b> Les scores ESG bruts contiennent des <b>biais structurels</b> — certains secteurs
+        (Technologie, Santé) sont systématiquement mieux notés que d'autres (Énergie, Matériaux).
+        Sans correction, les portefeuilles ESG surpondèrent ces secteurs « faciles ».<br><br>
+        <span class="pipe-step" style="background:#242836">Score brut</span> →
+        <span class="pipe-step" style="background:#f39c1233;color:#f39c12">Z-score intra-sectoriel</span> →
+        <span class="pipe-step" style="background:#2980b933;color:#2980b9">Rescale [0-100]</span> →
+        <span class="pipe-step" style="background:#27ae6033;color:#27ae60">Score corrigé</span><br><br>
+        <b>Étape 1 — Z-score sectoriel :</b> <code>z_i = (ESG_i − μ_s) / σ_s</code><br>
+        <b>Étape 2 — Rescale :</b> Transformation linéaire vers [0, 100].<br>
+        <b>Résultat :</b> Le biais inter-sectoriel est supprimé. Un score de 80 = « top 20% <b>de son secteur</b> ».
+    </div>
+    """, unsafe_allow_html=True)
+
+    yrs = sorted(D['esg_sector'].keys())
+    if not yrs:
+        st.warning("Données biais sectoriel non disponibles.")
+        return
+
+    yr = st.select_slider("Année", options=yrs, value=yrs[-1], key="bias_yr")
+    d = D['esg_sector'][yr]
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    with c1: metric_card("Moyenne globale", str(d['global_mean']))
+    with c2: metric_card("Nb secteurs", str(len(d['sectors'])))
+    max_b = max(d['biases'])
+    min_b = min(d['biases'])
+    with c3: metric_card("Max biais (+)", f"{max_b:.1f}", d['sectors'][d['biases'].index(max_b)], "pos")
+    with c4: metric_card("Max biais (−)", f"{min_b:.1f}", d['sectors'][d['biases'].index(min_b)], "neg")
+    with c5: metric_card("Amplitude", f"{max_b - min_b:.1f}", "→ supprimé après z-score", "neg")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        idx = sorted(range(len(d['biases'])), key=lambda i: d['biases'][i], reverse=True)
+        fig = plotly_fig(title="Biais sectoriel (écart à la moyenne globale)")
+        fig.add_trace(go.Bar(
+            y=[f"{d['sectors'][i]} (n={d['counts'][i]})" for i in idx],
+            x=[d['biases'][i] for i in idx],
+            orientation='h',
+            marker_color=['#27ae60' if d['biases'][i] >= 0 else '#e74c3c' for i in idx],
+        ))
+        fig.update_xaxes(title_text="Écart à la moyenne globale (biais brut)")
+        st.plotly_chart(fig, use_container_width=True)
+
+    with col2:
+        sb = D['size_bias'].get(yr, {})
+        if sb and sb.get('quintile_means'):
+            qn = list(sb['quintile_means'].keys())
+            fig = plotly_fig(title=f"Biais de taille — ρ={sb['corr']:.3f} (p={sb['p']:.4f})")
+            fig.add_trace(go.Bar(
+                x=qn, y=[sb['quintile_means'][q] for q in qn],
+                marker_color=['#e74c3c88', '#e67e2288', '#f39c1288', '#2980b988', '#27ae6088'],
+            ))
+            fig.update_yaxes(title_text="Score ESG moyen (avant correction)")
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("Données biais de taille non disponibles pour cette année.")
+
+    # Debiasing impact table
+    deb = D.get('debiasing_impact', {})
+    if deb:
+        st.subheader("Impact du Debiasing — Avant / Après")
+        rows = []
+        for y in sorted(deb.keys()):
+            dd = deb[y]
+            rows.append({
+                'Année': y, 'N': dd['n'], 'μ Brut': dd['raw_mean'], 'σ Brut': dd['raw_std'],
+                'μ Corrigé': dd['deb_mean'], 'σ Corrigé': dd['deb_std'], 'ρ Rank': dd['rank_corr'],
+                '|Δ| moyen': dd['mean_abs_change'],
+                'Spread sect. AVANT': dd['sector_spread_before'],
+                'Spread sect. APRÈS': dd['sector_spread_after'],
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+# ─── ESG PAGE 3: CONSENSUS ──────────────────────────────────────────────────
+def page_esg_consensus(D):
+    RN, BN = D['ref_name'], D['bloom_name']
+    st.markdown("## 📐 Construction du Consensus — Méthodologie")
+    st.caption("Comment le score ESG final est construit à partir des fournisseurs")
+
+    st.markdown(f"""
+    <div class="method-box" style="border-left-color:#27ae60">
+        <h3>📖 Pipeline de construction du consensus</h3>
+        <span class="pipe-step" style="background:#3498db33;color:#3498db">{RN}</span> +
+        <span class="pipe-step" style="background:#e67e2233;color:#e67e22">{BN}</span> →
+        <span class="pipe-step" style="background:#f39c1233;color:#f39c12">Z-score / provider</span> →
+        <span class="pipe-step" style="background:#8e44ad33;color:#8e44ad">Moyenne</span> →
+        <span class="pipe-step" style="background:#27ae6033;color:#27ae60">Consensus</span><br><br>
+        <b>Étape 1 :</b> Normalisation en <b>z-score</b> (μ=0, σ=1) par provider et par année.<br>
+        <b>Étape 2 :</b> Couvert par les deux → <b>moyenne des z-scores</b>. Un seul → z-score unique.<br>
+        <b>Étape 3 :</b> Rescale en score [0, 100].<br>
+        <b>Étape 4 :</b> Application de la <b>correction de biais sectoriel</b> (page précédente).
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Coverage
+    cov = D['provider_coverage']
+    if cov['years']:
+        fig = plotly_fig(title="Couverture par fournisseur")
+        fig.add_trace(go.Bar(x=cov['years'], y=cov['ref_n'], name=f"{RN} seul", marker_color='rgba(52,152,219,0.4)'))
+        fig.add_trace(go.Bar(x=cov['years'], y=cov['bloom_n'], name=f"{BN} seul", marker_color='rgba(230,126,34,0.4)'))
+        fig.add_trace(go.Bar(x=cov['years'], y=cov['common_n'], name="Commun (2 sources)", marker_color='rgba(39,174,96,0.5)'))
+        fig.add_trace(go.Scatter(x=cov['years'], y=cov['consensus_n'], name="Consensus final",
+                                 mode='lines+markers', line=dict(color='white', width=2.5), marker=dict(size=6)))
+        fig.update_yaxes(title_text="Nb entreprises couvertes")
+        st.plotly_chart(fig, use_container_width=True)
+
+    col1, col2 = st.columns(2)
+
+    # Evolution
+    with col1:
+        ev = D['esg_evolution']
+        if ev['years']:
+            fig = plotly_fig(title="Score consensus : Moyenne, P25, P75")
+            fig.add_trace(go.Scatter(x=ev['years'], y=ev['p75'], name='P75', line=dict(color='rgba(39,174,96,0.4)'),
+                                     fill=None, mode='lines'))
+            fig.add_trace(go.Scatter(x=ev['years'], y=ev['p25'], name='P25', line=dict(color='rgba(231,76,60,0.4)'),
+                                     fill='tonexty', fillcolor='rgba(52,152,219,0.07)', mode='lines'))
+            fig.add_trace(go.Scatter(x=ev['years'], y=ev['mean'], name='Moyenne',
+                                     line=dict(color='#2980b9', width=3), mode='lines+markers', marker=dict(size=6)))
+            fig.update_yaxes(title_text="Score consensus ESG")
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Quartile bounds
+    with col2:
+        qb = D['quartile_bounds']
+        if qb['years']:
+            fig = plotly_fig(title="Seuils de quartiles")
+            fig.add_trace(go.Scatter(x=qb['years'], y=qb['q75'], name='Q75 (seuil Q4)',
+                                     line=dict(color='#27ae60', width=2), mode='lines+markers'))
+            fig.add_trace(go.Scatter(x=qb['years'], y=qb['q50'], name='Médiane',
+                                     line=dict(color='#f39c12', width=2), mode='lines+markers'))
+            fig.add_trace(go.Scatter(x=qb['years'], y=qb['q25'], name='Q25 (seuil Q2)',
+                                     line=dict(color='#e74c3c', width=2), mode='lines+markers'))
+            fig.update_yaxes(title_text="Score ESG")
+            st.plotly_chart(fig, use_container_width=True)
+
+    col3, col4 = st.columns(2)
+
+    # Persistence
+    with col3:
+        qt = D['quartile_transitions']
+        if qt:
+            fig = plotly_fig(title="Persistance des quartiles (%)")
+            fig.add_trace(go.Bar(
+                x=[q['period'] for q in qt], y=[q['persistence'] for q in qt],
+                marker_color=['#27ae60' if q['persistence'] > 60 else '#f39c12' if q['persistence'] > 40 else '#e74c3c' for q in qt],
+            ))
+            fig.update_yaxes(range=[0, 100], title_text="% même quartile")
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Distribution histogram
+    with col4:
+        dist_yrs = sorted(D['esg_distribution'].keys())
+        if dist_yrs:
+            yr_dist = st.selectbox("Année distribution", dist_yrs, index=len(dist_yrs) - 1, key="dist_yr")
+            dd = D['esg_distribution'][yr_dist]
+            labels = [f"{e:.0f}" for e in dd['edges'][:-1]]
+            fig = plotly_fig(title=f"Distribution — n={dd['count']} | μ={dd['mean']} | σ={dd['std']}")
+            fig.add_trace(go.Bar(x=labels, y=dd['hist'], marker_color='rgba(41,128,185,0.7)',
+                                 marker_line_color='#2980b9', marker_line_width=1))
+            fig.update_yaxes(title_text="Nb")
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Top improvers / decliners
+    col5, col6 = st.columns(2)
+    with col5:
+        st.subheader("🟢 Top Améliorations")
+        if D['top_improvers']:
+            st.dataframe(pd.DataFrame(D['top_improvers']), use_container_width=True, hide_index=True)
+    with col6:
+        st.subheader("🔴 Top Détériorations")
+        if D['top_decliners']:
+            st.dataframe(pd.DataFrame(D['top_decliners']), use_container_width=True, hide_index=True)
+
+
+# ─── M9 PERFORMANCE ─────────────────────────────────────────────────────────
+def page_m9_performance(D):
+    st.markdown("## 💰 Performance des Stratégies")
+    st.caption("Module 9")
+
+    df_met = D['df_metrics']
+    if isinstance(df_met, pd.DataFrame) and len(df_met) > 0:
+        bic = df_met[df_met['Scenario'] == 'Best-in-Class'].iloc[0] if 'Best-in-Class' in df_met['Scenario'].values else {}
+        spy = df_met[df_met['Scenario'] == 'S&P 500 (SPY)'].iloc[0] if 'S&P 500 (SPY)' in df_met['Scenario'].values else {}
+        c1, c2, c3, c4 = st.columns(4)
+        with c1: metric_card("BIC Ret ann.", f"{bic.get('Ret ann%', '—')}%", css_class="pos")
+        with c2: metric_card("BIC Sharpe", f"{bic.get('Sharpe', '—')}", css_class="pos")
+        with c3: metric_card("BIC Max DD", f"{bic.get('Max DD%', '—')}%", css_class="neg")
+        with c4: metric_card("SPY Sharpe", f"{spy.get('Sharpe', '—')}")
+
+    # Performance chart
+    curves = D['curves_raw']
+    if curves:
+        fig = plotly_fig(title="Performance cumulée (%)")
+        for n, c in curves.items():
+            is_bm = n in BENCHMARKS
+            fig.add_trace(go.Scatter(
+                x=c.index, y=(c / c.iloc[0] - 1) * 100, name=n,
+                line=dict(color=gc(n), width=1.5 if is_bm else 2.5, dash='dash' if is_bm else 'solid'),
+                opacity=0.6 if is_bm else 1.0,
+            ))
+        fig.update_yaxes(title_text="%")
+        fig.update_layout(hovermode='x unified')
+        st.plotly_chart(fig, use_container_width=True)
+
+    # Metrics table
+    if isinstance(df_met, pd.DataFrame) and len(df_met) > 0:
+        st.subheader("📊 Métriques")
+        cols = [c for c in ['Scenario', 'Ret ann%', 'Vol ann%', 'Sharpe', 'Sortino', 'Max DD%', 'Calmar', 'Win%'] if c in df_met.columns]
+        st.dataframe(df_met[cols].sort_values('Sharpe', ascending=False), use_container_width=True, hide_index=True)
+
+    # Annual returns
+    ann = D['annual_returns']
+    if ann:
+        st.subheader("📊 Rendements annuels")
+        strat = st.selectbox("Stratégie", list(ann.keys()), key="ann_strat")
+        ar = ann[strat]
+        fig = plotly_fig(title=f"Rendements annuels — {strat}")
+        fig.add_trace(go.Bar(
+            x=ar['years'], y=ar['returns'],
+            marker_color=[gc(strat) if r >= 0 else '#e74c3c' for r in ar['returns']],
+        ))
+        fig.update_yaxes(title_text="%")
+        st.plotly_chart(fig, use_container_width=True)
+
+
+# ─── M9 FACTORS ─────────────────────────────────────────────────────────────
+def page_m9_factors(D):
+    st.markdown("## 🧬 Facteurs FF6")
+    st.caption("Régression + Rolling Loadings")
+
+    df_ff = D['df_ff']
+    if isinstance(df_ff, pd.DataFrame) and len(df_ff) > 0:
+        col1, col2 = st.columns(2)
+
+        # Alpha chart
+        with col1:
+            alpha_col = None
+            for c in df_ff.columns:
+                if 'α' in c or 'lpha' in c.lower():
+                    alpha_col = c
+                    break
+            name_col = None
+            for c in ['Scenario', 'Name']:
+                if c in df_ff.columns:
+                    name_col = c
+                    break
+            if alpha_col and name_col:
+                sorted_df = df_ff.sort_values(alpha_col, ascending=False)
+                fig = plotly_fig(title="Alpha FF6 (%)")
+                fig.add_trace(go.Bar(
+                    x=sorted_df[name_col], y=sorted_df[alpha_col],
+                    marker_color=[gc(n) for n in sorted_df[name_col]],
+                ))
+                fig.update_yaxes(title_text="%/an")
+                st.plotly_chart(fig, use_container_width=True)
+
+        # Betas chart
+        with col2:
+            facs = [c for c in df_ff.columns if c.startswith('β')]
+            if facs and name_col:
+                fig = plotly_fig(title="Betas")
+                for i, fac in enumerate(facs):
+                    fig.add_trace(go.Bar(
+                        x=df_ff[name_col], y=df_ff[fac], name=fac,
+                        marker_color=FC[i % len(FC)] + 'aa',
+                    ))
+                fig.update_layout(barmode='group')
+                st.plotly_chart(fig, use_container_width=True)
+
+        # FF6 table
+        st.subheader("📊 Détail FF6")
+        st.dataframe(df_ff, use_container_width=True, hide_index=True)
+
+    # Rolling loadings
+    rl = D.get('rolling_loadings', {})
+    if rl:
+        st.subheader("Rolling Loadings")
+        strat = st.selectbox("Stratégie", list(rl.keys()), key="rl_strat")
+        df_rl = rl[strat]
+        if isinstance(df_rl, pd.DataFrame) and len(df_rl) > 0:
+            t = df_rl.iloc[::5]
+            fig = plotly_fig(title=f"Rolling Loadings — {strat}")
+            for i, col in enumerate(t.columns):
+                if col.lower() == 'alpha':
+                    continue
+                fig.add_trace(go.Scatter(
+                    x=t.index, y=t[col], name=col, mode='lines',
+                    line=dict(color=FC[i % len(FC)], width=1.5),
+                ))
+            fig.update_layout(hovermode='x unified')
+            st.plotly_chart(fig, use_container_width=True)
+
+
+# ─── M9 RISK ────────────────────────────────────────────────────────────────
+def page_m9_risk(D):
+    st.markdown("## ⚠️ Risque & Positions")
+    st.caption("DD, Bear, Régimes, Turnover, Positions")
+
+    # Drawdowns
+    curves = D['curves_raw']
+    if curves:
+        fig = plotly_fig(title="Drawdowns")
+        for n, c in curves.items():
+            if n in BENCHMARKS:
+                continue
+            dd = (c - c.cummax()) / c.cummax() * 100
+            fig.add_trace(go.Scatter(
+                x=dd.index, y=dd.values, name=n, mode='lines',
+                line=dict(color=gc(n), width=1.5),
+                fill='tozeroy', fillcolor=gc(n) + '22',
+            ))
+        fig.update_yaxes(title_text="%")
+        fig.update_layout(hovermode='x unified')
+        st.plotly_chart(fig, use_container_width=True)
+
+    col1, col2 = st.columns(2)
+
+    # Bear markets
+    with col1:
+        df_bear = D['df_bear']
+        if isinstance(df_bear, pd.DataFrame) and len(df_bear) > 0:
+            st.subheader("🐻 Bear Markets")
+            st.dataframe(df_bear, use_container_width=True, hide_index=True)
+
+    # Regimes
+    with col2:
+        df_reg = D['df_regime']
+        if isinstance(df_reg, pd.DataFrame) and len(df_reg) > 0:
+            st.subheader("🔄 Régimes")
+            st.dataframe(df_reg, use_container_width=True, hide_index=True)
+
+    col3, col4 = st.columns(2)
+
+    # Turnover
+    with col3:
+        yt = D['yearly_turnovers']
+        if yt:
+            fig = plotly_fig(title="Turnover")
+            for n, data in yt.items():
+                years = sorted(data.keys())
+                fig.add_trace(go.Scatter(
+                    x=[int(y) for y in years], y=[float(data[y]) for y in years],
+                    name=n, mode='lines+markers', line=dict(color=gc(n), width=2),
+                ))
+            fig.update_yaxes(title_text="TO", range=[0, 2.2])
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Sector composition
+    with col4:
+        df_sec = D['df_sec_comp']
+        if isinstance(df_sec, pd.DataFrame) and len(df_sec) > 0 and 'Stratégie' in df_sec.columns:
+            strats = df_sec['Stratégie'].unique().tolist()
+            sel = st.selectbox("Stratégie", strats, key="sec_strat")
+            sub = df_sec[df_sec['Stratégie'] == sel].sort_values('Poids%', ascending=True)
+            fig = plotly_fig(title=f"Secteurs — {sel}")
+            fig.add_trace(go.Bar(
+                y=sub['Secteur'], x=sub['Poids%'], orientation='h',
+                marker_color=[P12[i % 12] for i in range(len(sub))],
+            ))
+            fig.update_xaxes(title_text="%")
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Positions
+    dt = D['detail_tables']
+    if dt:
+        st.subheader("📋 Positions")
+        strat_pos = st.selectbox("Stratégie", list(dt.keys()), key="pos_strat")
+        df_pos = dt[strat_pos]
+        if isinstance(df_pos, pd.DataFrame) and len(df_pos) > 0:
+            search = st.text_input("🔍 Rechercher...", key="pos_search")
+            sort_col = st.selectbox("Trier par", ['Contrib%', 'Poids%', 'ESG', 'Sharpe'], key="pos_sort")
+            if search:
+                mask = df_pos.apply(lambda row: row.astype(str).str.contains(search, case=False).any(), axis=1)
+                df_pos = df_pos[mask]
+            if sort_col in df_pos.columns:
+                df_pos = df_pos.sort_values(sort_col, ascending=False)
+            st.dataframe(df_pos.head(50), use_container_width=True, hide_index=True)
+
+
+# ─── M10 QUARTILES ──────────────────────────────────────────────────────────
+def page_m10_quartiles(D):
+    st.markdown("## 📶 Quartiles ESG")
+    st.caption("Module 10 — Portefeuilles par quartile")
+
+    qc = D['quartile_curves_raw']
+    qf = D['quartile_ff6']
+
+    if not qc and not qf:
+        st.error("❌ Données quartiles vides.\n\n1. Vérifiez que Module 10 a bien tourné\n2. Ajoutez `pickle.dump(R10, ...)` en fin de Module 10\n3. Relancez Module 11")
+        return
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        if qc:
+            fig = plotly_fig(title="Performance cumulée Q1-Q4")
+            for q, c in qc.items():
+                fig.add_trace(go.Scatter(
+                    x=c.index, y=(c / c.iloc[0] - 1) * 100, name=q, mode='lines',
+                    line=dict(color=Q_COLORS.get(q, '#666'), width=2.5),
+                ))
+            fig.update_yaxes(title_text="%")
+            fig.update_layout(hovermode='x unified')
+            st.plotly_chart(fig, use_container_width=True)
+
+    with col2:
+        if qf:
+            fig = plotly_fig(title="Alpha FF6 par quartile")
+            fig.add_trace(go.Bar(
+                x=[q['Quartile'] for q in qf],
+                y=[q['Alpha%'] for q in qf],
+                marker_color=[Q_COLORS.get(q['Quartile'], '#666') for q in qf],
+            ))
+            fig.update_yaxes(title_text="Alpha (%/an)")
+            st.plotly_chart(fig, use_container_width=True)
+
+    if qf:
+        st.subheader("📊 Détail FF6 quartiles")
+        st.dataframe(pd.DataFrame(qf), use_container_width=True, hide_index=True)
+
+
+# ─── M10 LONG-SHORT & FM ────────────────────────────────────────────────────
+def page_m10_long_short(D):
+    st.markdown("## 📉 Long-Short & Fama-MacBeth")
+    st.caption("FM slopes, Bootstrap, Sub-période")
+
+    col1, col2 = st.columns(2)
+
+    # FM slopes
+    with col1:
+        fm = D['fm_slopes']
+        if isinstance(fm, pd.DataFrame) and len(fm) > 0:
+            slopes = fm['slope'].values * 10000
+            idx = fm.index
+            # Moving average
+            w = 12
+            smooth = pd.Series(slopes).rolling(w, min_periods=1).mean().values
+            fig = plotly_fig(title="FM ESG Slope (bps)")
+            fig.add_trace(go.Scatter(x=list(range(len(slopes))), y=slopes, name='ESG slope (bps)',
+                                     mode='lines', line=dict(color='rgba(41,128,185,0.3)', width=1)))
+            fig.add_trace(go.Scatter(x=list(range(len(smooth))), y=smooth, name='MA-12',
+                                     mode='lines', line=dict(color='#e74c3c', width=2.5)))
+            fig.update_yaxes(title_text="bps")
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Bootstrap
+    with col2:
+        bt = D['bootstrap']
+        if isinstance(bt, pd.DataFrame) and len(bt) > 0:
+            sr_col = next((c for c in bt.columns if 'sr_med' in c.lower() or 'sharpe' in c.lower()), None)
+            nm_col = next((c for c in bt.columns if 'strat' in c.lower() or 'scenario' in c.lower()), bt.columns[0])
+            if sr_col:
+                fig = plotly_fig(title="Bootstrap Sharpe CI")
+                fig.add_trace(go.Bar(
+                    x=bt[nm_col], y=bt[sr_col],
+                    marker_color=[gc(n) for n in bt[nm_col]],
+                ))
+                fig.update_yaxes(title_text="Sharpe")
+                st.plotly_chart(fig, use_container_width=True)
+
+    # Sub-period table
+    sp = D['sub_period']
+    if isinstance(sp, pd.DataFrame) and len(sp) > 0:
+        st.subheader("📊 Sub-Period")
+        st.dataframe(sp, use_container_width=True, hide_index=True)
+
+
+# ─── M10 TIME-VARYING ───────────────────────────────────────────────────────
+def page_m10_time_varying(D):
+    st.markdown("## ⏳ Time-Varying Premium")
+    st.caption("Rolling alpha, spread, réglementaire")
+
+    col1, col2 = st.columns(2)
+
+    # Rolling LS
+    with col1:
+        rls = D['roll_ls_raw']
+        if rls is not None and len(rls) > 0:
+            alpha_col = next((c for c in rls.columns if 'lpha' in c.lower()), None)
+            if alpha_col:
+                vals = rls[alpha_col].values
+                w = 63
+                smooth = pd.Series(vals).rolling(w, min_periods=1).mean().values
+                fig = plotly_fig(title="Rolling Alpha L-S (%)")
+                fig.add_trace(go.Scatter(
+                    x=rls.index, y=smooth, mode='lines',
+                    line=dict(color='#e74c3c', width=2),
+                    fill='tozeroy', fillcolor='rgba(231,76,60,0.07)',
+                ))
+                fig.update_yaxes(title_text="Alpha (%/an)")
+                fig.update_layout(hovermode='x unified')
+                st.plotly_chart(fig, use_container_width=True)
+
+    # Spread annual
+    with col2:
+        spy = D['spread_annual']
+        if spy:
+            years = sorted(spy.keys())
+            vals = [float(spy[y]) for y in years]
+            fig = plotly_fig(title="Spread annuel Q4−Q1 (%)")
+            fig.add_trace(go.Bar(
+                x=[int(y) + 1 for y in years], y=vals,
+                marker_color=['#27ae60' if v >= 0 else '#e74c3c' for v in vals],
+            ))
+            fig.update_yaxes(title_text="Spread Q4−Q1 (%)")
+            st.plotly_chart(fig, use_container_width=True)
+
+    col3, col4 = st.columns(2)
+
+    with col3:
+        rb = D['reg_break']
+        if isinstance(rb, pd.DataFrame) and len(rb) > 0:
+            st.subheader("🏛️ Overlay Réglementaire")
+            st.dataframe(rb, use_container_width=True, hide_index=True)
+
+    with col4:
+        cp = D['cond_premium']
+        if isinstance(cp, pd.DataFrame) and len(cp) > 0:
+            st.subheader("Premium Conditionnel")
+            st.dataframe(cp, use_container_width=True, hide_index=True)
+
+
+# ─── M10 MOMENTUM ───────────────────────────────────────────────────────────
+def page_m10_momentum(D):
+    st.markdown("## 🚀 Momentum ESG & Récap")
+    st.caption("ΔESG, GMB, BIC vs BIU, tests finaux")
+
+    col1, col2 = st.columns(2)
+
+    # Momentum curves
+    with col1:
+        mc = D['momentum_curves_raw']
+        if mc:
+            fig = plotly_fig(title="ΔESG Momentum")
+            for q, c in mc.items():
+                fig.add_trace(go.Scatter(
+                    x=c.index, y=(c / c.iloc[0] - 1) * 100, name=q, mode='lines',
+                    line=dict(color=QM_COLORS.get(q, '#666'), width=2.5),
+                ))
+            fig.update_yaxes(title_text="%")
+            fig.update_layout(hovermode='x unified')
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Momentum FF6
+    with col2:
+        mf = D['momentum_ff6']
+        if isinstance(mf, pd.DataFrame) and len(mf) > 0:
+            q_col = next((c for c in mf.columns if 'uartile' in c or c in ['Name', 'Scenario']), mf.columns[0])
+            a_col = next((c for c in mf.columns if 'lpha' in c.lower()), mf.columns[1] if len(mf.columns) > 1 else None)
+            if a_col:
+                fig = plotly_fig(title="Momentum FF6 Alphas")
+                fig.add_trace(go.Bar(
+                    x=mf[q_col], y=mf[a_col],
+                    marker_color=[QM_COLORS.get(q, '#666') for q in mf[q_col]],
+                ))
+                fig.update_yaxes(title_text="Alpha (%/an)")
+                st.plotly_chart(fig, use_container_width=True)
+
+    col3, col4 = st.columns(2)
+
+    # GMB
+    with col3:
+        g = D.get('gmb_stats', {})
+        st.subheader("GMB Factor")
+        c1, c2, c3 = st.columns(3)
+        with c1: metric_card("GMB ann.", f"{f(g.get('GMB ann%'))}%", css_class=val_class(g.get('GMB ann%')))
+        with c2: metric_card("t-stat", f(g.get('t'), 3))
+        with c3: metric_card("Pricé?", "✅" if g.get('Pricé') else "❌")
+
+    # BIC vs BIU
+    with col4:
+        b = D.get('bic_vs_biu', {})
+        st.subheader("BIC vs BIU")
+        c1, c2, c3 = st.columns(3)
+        with c1: metric_card("Δ BIC−BIU", f"{f(b.get('Δ BIC-BIU ann%'))}%", css_class=val_class(b.get('Δ BIC-BIU ann%')))
+        with c2: metric_card("p-value", f(b.get('p-value'), 4))
+        with c3: metric_card("Corrélation", f(b.get('Corrélation'), 4))
+
+    # Tests recap
+    ts = D.get('tests_recap', [])
+    if ts:
+        st.subheader("✅ Récapitulatif Tests Académiques")
+        df_tests = pd.DataFrame(ts)
+        n_pass = sum(1 for t in ts if t['verdict'] == '✅')
+        st.dataframe(df_tests, use_container_width=True, hide_index=True)
+        st.success(f"**TOTAL : {n_pass}/{len(ts)} passés ({round(n_pass / len(ts) * 100)}%)**")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# MAIN APP
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    # Sidebar navigation
+    with st.sidebar:
+        st.markdown("## 📊 ESG Dashboard v5")
+
+        st.markdown("---")
+        st.markdown("#### 🏷️ Scores ESG")
+        pages_esg = {
+            "🔀 Divergences REF / BLOOM": "esg_div",
+            "⚖️ Méthode Correction Biais": "esg_bias",
+            "📐 Méthode Consensus": "esg_evol",
+        }
+        st.markdown("#### 📈 Module 9")
+        pages_m9 = {
+            "💰 Performance": "m9_perf",
+            "🧬 Facteurs FF6": "m9_fact",
+            "⚠️ Risque & Positions": "m9_risk",
+        }
+        st.markdown("#### 🔬 Module 10")
+        pages_m10 = {
+            "📶 Quartiles ESG": "m10_q",
+            "📉 Long-Short & FM": "m10_ls",
+            "⏳ Time-Varying": "m10_tv",
+            "🚀 Momentum & Recap": "m10_mom",
+        }
+
+        all_pages = {**pages_esg, **pages_m9, **pages_m10}
+        selected = st.radio("Navigation", list(all_pages.keys()), label_visibility="collapsed")
+        page_id = all_pages[selected]
+
+    # Load & prepare data
+    try:
+        R, R10, EP = load_all()
+        D = prepare_data(R, R10, EP)
+    except FileNotFoundError as e:
+        st.error(f"❌ Fichier pickle introuvable : {e}\n\nVérifiez les chemins : `{PICKLE_M9}`, `{PICKLE_M10}`, `{PICKLE_ESG}`")
+        return
+    except Exception as e:
+        st.error(f"❌ Erreur de chargement : {e}")
+        return
+
+    # Router
+    page_map = {
+        "esg_div": page_esg_divergences,
+        "esg_bias": page_esg_bias,
+        "esg_evol": page_esg_consensus,
+        "m9_perf": page_m9_performance,
+        "m9_fact": page_m9_factors,
+        "m9_risk": page_m9_risk,
+        "m10_q": page_m10_quartiles,
+        "m10_ls": page_m10_long_short,
+        "m10_tv": page_m10_time_varying,
+        "m10_mom": page_m10_momentum,
+    }
+
+    page_map[page_id](D)
+
+
+if __name__ == "__main__":
+    main()
